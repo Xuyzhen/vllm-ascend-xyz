@@ -170,7 +170,7 @@ class DyntraLBPolicyMixin(_SchedulerBase):
                 RequestStatus.PREEMPTED,
             ):
                 continue
-            if request.num_computed_tokens != 0:
+            if request.num_computed_tokens != 0 or request.skip_reading_external_kv:
                 continue
             if kv_prefetch_count >= kv_prefetch_limit:
                 kv_not_ready_req_ids.add(request.request_id)
@@ -751,7 +751,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                     did_prefix_cache_lookup = True
                     hit_diverged = False
                     # Get locally-cached tokens.
-                    if self.connector is not None:
+                    if self.connector is not None and not request.skip_reading_external_kv:
                         # A KV connector transfers the missing suffix, which needs a
                         # hybrid-aware lookup that can diverge across groups.
                         (
@@ -762,6 +762,7 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                             supports_partial_tail,
                         ) = self._get_connector_computed_blocks(request)
                     else:
+                        supports_partial_tail = False
                         (
                             new_computed_blocks,
                             num_new_local_computed_tokens,
@@ -779,6 +780,8 @@ class DyntraLBScheduler(DyntraLBPolicyMixin, Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, block_aligned_local
                         )
+                        if request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because

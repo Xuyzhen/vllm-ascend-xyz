@@ -183,6 +183,7 @@ def create_request(
     do_remote_prefill: bool = False,
     num_remote_blocks: int = 3,
     block_size: int = 16,
+    sampling_params: SamplingParams | None = None,
 ) -> Request:
     """Make dummy request for testing."""
     global _none_hash_initialized
@@ -214,8 +215,8 @@ def create_request(
             remote_dcp_size=1,
         )
 
-    max_tokens = 1 if do_remote_decode else max_tokens
-    sampling_params = SamplingParams(max_tokens=max_tokens)
+    if sampling_params is None:
+        sampling_params = SamplingParams(max_tokens=1 if do_remote_decode else max_tokens)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
     prompt_token_ids = [i * request_id for i in range(num_tokens)]

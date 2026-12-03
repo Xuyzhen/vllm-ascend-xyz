@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
@@ -23,6 +24,58 @@ from vllm_ascend.core.recompute_scheduler import (
     RecomputeScheduler,
 )
 from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
+
+
+@pytest.mark.parametrize("scheduler_cls", [BalanceScheduler, DyntraLBScheduler, RecomputeScheduler])
+@pytest.mark.parametrize("remote_match", [(32, False), (32, True), (None, False)])
+@pytest.mark.parametrize("score_prompt", [True, False])
+def test_scheduler_respects_prompt_scoring_external_cache_limit(scheduler_cls, remote_match, score_prompt):
+    block_size = 16
+    prompt_length = 4 * block_size
+    score_start = block_size + 1
+    config = make_dyntra_test_config(block_size=block_size)
+    config.kv_transfer_config = None
+    scheduler = create_dyntra_lb_scheduler(config, scheduler_cls=scheduler_cls)
+    if isinstance(scheduler, BalanceScheduler):
+        scheduler._balance_enabled = True
+        scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
+
+    connector = MagicMock(spec=KVConnectorBase_V1)
+    connector.get_num_new_matched_tokens.return_value = remote_match
+    connector.requires_kv_delivery = False
+    connector.supports_divergent_local_hybrid_hits = False
+    scheduler.connector = connector
+
+    sampling_params = None
+    if score_prompt:
+        sampling_params = SamplingParams(
+            prompt_logprobs=1,
+            prompt_logprob_start=score_start,
+            skip_reading_prefix_cache=False,
+        )
+    request = create_request(1, num_tokens=prompt_length, block_size=block_size, sampling_params=sampling_params)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    remote_tokens, async_load = remote_match
+    if score_prompt:
+        (scheduled,) = output.scheduled_new_reqs
+        assert scheduled.req_id == request.request_id
+        assert scheduled.num_computed_tokens == 0
+        assert output.num_scheduled_tokens[request.request_id] == prompt_length
+        assert request.status == RequestStatus.RUNNING
+        assert not output.has_sync_kv_loads
+        assert connector.update_state_after_alloc.call_args.args[2] == 0
+    elif async_load:
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert request.request_id not in output.num_scheduled_tokens
+    elif remote_tokens is None:
+        assert request.request_id not in output.num_scheduled_tokens
+    else:
+        (scheduled,) = output.scheduled_new_reqs
+        assert scheduled.num_computed_tokens == remote_tokens
+        assert output.num_scheduled_tokens[request.request_id] == prompt_length - remote_tokens
+        assert output.has_sync_kv_loads
 
 
 @pytest.mark.parametrize(

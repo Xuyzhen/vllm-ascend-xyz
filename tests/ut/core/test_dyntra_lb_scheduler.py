@@ -1,10 +1,11 @@
 import time
 from types import SimpleNamespace
 from typing import Any, TypeVar
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.config import VllmConfig
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -1447,6 +1448,29 @@ def test_dyntra_lb_prefetch_skips_ineligible_requests(monkeypatch):
     assert scheduler._run_lb_kv_prefetch() == set()
     assert idle.status == RequestStatus.WAITING
     assert idle in scheduler.waiting
+
+
+def test_dyntra_lb_prefetch_skips_prompt_scoring(monkeypatch):
+    scheduler = create_dyntra_lb_scheduler(make_dyntra_test_config(), scheduler_cls=DyntraLBScheduler)
+    scheduler._lb_kv_prefetch_enabled = True
+    request = create_request(
+        request_id=1,
+        num_tokens=4 * scheduler.block_size,
+        block_size=scheduler.block_size,
+        sampling_params=SamplingParams(
+            prompt_logprobs=1,
+            prompt_logprob_start=scheduler.block_size,
+            skip_reading_prefix_cache=False,
+        ),
+    )
+    scheduler.add_request(request)
+    prefetch_lookup = Mock(return_value=(2 * scheduler.block_size, True))
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", prefetch_lookup)
+
+    assert scheduler._run_lb_kv_prefetch() == set()
+    prefetch_lookup.assert_not_called()
+    assert request.status == RequestStatus.WAITING
+    assert request.num_computed_tokens == 0
 
 
 def test_dyntra_lb_freeze_and_newly_added_out_blk():

@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
+from vllm import SamplingParams
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched import scheduler as scheduler_module
@@ -17,6 +18,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 from tests.ut.kv_offload.utils import create_model_runner_output, create_request, create_vllm_config
 from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
 from vllm_ascend.patch.platform import patch_mamba_block_aligned_split as split_patch
+from vllm_ascend.patch.platform.patch_balance_schedule import BalanceScheduler
 
 
 def _make_scheduler(
@@ -118,6 +120,45 @@ def _prefill_intervals(scheduler, request):
             feedback.sampled_token_ids = [[]]
             scheduler.update_from_output(output, feedback)
     return intervals
+
+
+@pytest.mark.parametrize("start_offset,expected_blocks", [(-1, 0), (0, 1), (1, 1)])
+def test_balance_hybrid_prefix_hit_stops_before_prompt_scoring(monkeypatch, tmp_path, start_offset, expected_blocks):
+    scheduler = _make_scheduler(
+        monkeypatch, tmp_path, BalanceScheduler, has_mamba=True, cache_mode="align", budget=128
+    )
+    scheduler._balance_enabled = True
+    scheduler.balance_queue = [torch.tensor([0], dtype=torch.int)]
+    block_size = scheduler.block_size
+    prompt_length = 4 * block_size
+    score_start = block_size + start_offset
+    cache_manager = scheduler.kv_cache_manager
+    # Keep all warmed checkpoints so the test only exercises the lookup bound.
+    cache_manager.coordinator.retention_interval = None
+    warm = create_request(1, num_tokens=prompt_length, block_size=block_size)
+    for _ in range(prompt_length // block_size):
+        assert cache_manager.allocate_slots(warm, block_size) is not None
+        warm.num_computed_tokens += block_size
+    cache_manager.free(warm)
+    assert cache_manager.get_computed_blocks(warm)[1] > score_start
+
+    request = create_request(
+        1,
+        num_tokens=prompt_length,
+        block_size=block_size,
+        sampling_params=SamplingParams(
+            prompt_logprob_token_ids=[[1]] * (prompt_length - score_start - 1),
+            prompt_logprob_start=score_start,
+            skip_reading_prefix_cache=False,
+        ),
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+
+    (scheduled,) = output.scheduled_new_reqs
+    assert scheduled.req_id == request.request_id
+    assert scheduled.num_computed_tokens == expected_blocks * block_size
+    assert scheduled.num_computed_tokens + output.num_scheduled_tokens[request.request_id] > score_start
 
 
 @pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])

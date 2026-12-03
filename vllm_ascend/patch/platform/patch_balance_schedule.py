@@ -489,9 +489,10 @@ class BalanceScheduler(Scheduler):
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
                     did_prefix_cache_lookup = True
-                    # Get locally-cached tokens.
+                    # Divergent hybrid hits require external KV to restore the missing state.
                     if (
                         self.connector is not None
+                        and not request.skip_reading_external_kv
                         and self.has_mamba_layers
                         and isinstance(
                             self.kv_cache_manager.coordinator,
@@ -528,6 +529,8 @@ class BalanceScheduler(Scheduler):
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, num_new_local_computed_tokens
                         )
+                        if request.skip_reading_external_kv:
+                            ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
