@@ -1411,7 +1411,7 @@ class NPUWorker(GPUWorker):
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
-        set_random_seed(self.model_config.seed)
+        set_random_seed(self.model_config.seed, self.vllm_config.parallel_config.data_parallel_index)
         # Skip startup objects in cyclic collections during inference, as GPUWorker does.
         freeze_gc_heap()
         return CompilationTimes(

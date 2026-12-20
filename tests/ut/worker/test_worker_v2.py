@@ -21,10 +21,11 @@ kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_wa
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
+@pytest.mark.parametrize("dp_index", [0, 1])
+def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager, dp_index):
     from vllm_ascend.worker.worker import NPUWorker
 
-    events: list[tuple[str] | tuple[str, int]] = []
+    events: list[tuple[str] | tuple[str, int] | tuple[str, int, int]] = []
     compilation_config = SimpleNamespace(
         compile_sizes=[2, 4],
         cudagraph_mode=CUDAGraphMode.NONE,
@@ -34,11 +35,12 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     worker = SimpleNamespace(
         vllm_config=SimpleNamespace(
             compilation_config=compilation_config,
+            parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_index=dp_index),
             kernel_config=SimpleNamespace(enable_jit_warmup=True),
         ),
         # Pinned off so this test keeps measuring the kernel_warmup / capture
         # ordering instead of the V2 Triton warmup added on top of it.
-        model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
+        model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=42),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
             supports_v2_triton_warmup=lambda: False,
@@ -53,7 +55,10 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         ),
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
         patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
-        patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
+        patch(
+            "vllm_ascend.worker.worker.set_random_seed",
+            side_effect=lambda seed, index: events.append(("seed", seed, index)),
+        ),
         patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
@@ -61,7 +66,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
-    expected.extend([("seed", 0), ("freeze_gc",)])
+    expected.extend([("seed", 42, dp_index), ("freeze_gc",)])
     assert events == expected
 
 
